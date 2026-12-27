@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.v.outputs.matrix }}
+      runners: ${{ steps.v.outputs.runners }}
       newest: ${{ steps.v.outputs.newest }}
       full: ${{ steps.f.outputs.full }}
     steps:
@@ -108,7 +109,10 @@ jobs:
     # Dependabot actors get no egress/secrets, so the live Splunk E2E can only
     # fail for them. CLI AppInspect still covers Dependabot PRs.
     if: github.actor != 'dependabot[bot]' && needs.splunk-versions.outputs.full == 'true'
-    runs-on: ubuntu-24.04
+    # Splunk 10.4's MongoDB refuses Linux 6.19+ (ubuntu-24.04 is on 7.0 now), so each leg runs
+    # on the runner the shared splunk-versions.json names for it. The upgrade test restarts
+    # Splunk twice and waits for the KV store each time.
+    runs-on: ${{ fromJSON(needs.splunk-versions.outputs.runners)[matrix.splunk] }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -152,6 +156,11 @@ jobs:
           [ -n "$v" ] || { echo "::error::no version in the tarball's app.conf"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "::notice::Testing ${tarballs[0]} (app.conf version $v)"
+          # A second, untouched copy for the upgrade test: stage/ is the running app
+          # (Splunk's container writes into it, and the test swaps its contents), so the
+          # build the upgrade installs must come from somewhere else.
+          rm -r -f build && mkdir -p build/TA-stocks
+          tar -xzf "${tarballs[0]}" -C build/TA-stocks --strip-components=1
           # The one file added to the shipped package: point the Tiingo inputs at the
           # mock upstream (docker/mock). splunkd does not pass container env vars to
           # modular inputs, so the add-on reads this app-local file. The live job
@@ -217,6 +226,24 @@ jobs:
         with:
           container: ta_stocks_splunk
           app: TA-stocks
+
+      # Last, because it swaps the add-on under Splunk and restarts it: the latest
+      # release is installed and configured, then this build over it.
+      - name: Upgrade from the latest release
+        # Also after a red suite (like the browser tests), so one run says whether an
+        # upgrade works.
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SPLUNK_MGMT_URL: https://127.0.0.1:8089
+          SPLUNK_USER: admin
+          SPLUNK_PASSWORD: Changeme1!
+          SPLUNK_CONTAINER: ta_stocks_splunk
+          TIINGO_MOCK: "1"
+          NEW_BUILD: build/TA-stocks
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: pytest tests/upgrade/upgrade_from_release.py -v -ra -p no:cacheprovider
 
       - name: Splunk logs on failure
         if: failure()
