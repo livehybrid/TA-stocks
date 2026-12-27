@@ -159,7 +159,9 @@ def run(splunk):
 
 
 def _av_failed():
-    return any("Exception raised while ingesting" in ln for ln in te.log_lines("hyg_av"))
+    # The handler's line today, or the type-only line the Tiingo inputs log (once this is fixed).
+    return any("Exception raised while ingesting" in ln or "run failed kind=alphavantage_daily" in ln
+               for ln in te.log_lines("hyg_av"))
 
 
 def test_secrets_are_long_and_distinct():
