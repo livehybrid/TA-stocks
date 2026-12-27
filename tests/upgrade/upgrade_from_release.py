@@ -161,6 +161,13 @@ chmod -R a+rwX .
     return json.loads(body)["entry"][0]["content"].get("version")
 
 
+def _checkpoint_files(kind, name):
+    """Checkpoint files in the kind's directory that belong to the input, listed by the
+    container's own ls (the add-on's path logic is not consulted)."""
+    rc, out = _docker("sh", "-c", f"ls {te.MODINPUTS}/{kind} 2>/dev/null || true")
+    return sorted(f for f in out.split() if name in f)
+
+
 def _mock_requests():
     """The mock's requests for this file's tickers (the log is shared with every earlier suite)."""
     mine = {t for _, t in INPUTS.values()}
@@ -230,6 +237,7 @@ def upgrade(splunk):
         out["new_requests"], out["new_runs"], out["new_failures"] = _run_all_once(splunk)
         out["new_events"] = _events(splunk)
         out["new_checkpoints"] = {n: te.read_checkpoint(k, n) for n, (k, _) in INPUTS.items()}
+        out["checkpoint_files"] = {n: _checkpoint_files(k, n) for n, (k, _) in INPUTS.items()}
         out["logging"] = splunk.get_json(LOGGING_CONF)["entry"][0]["content"]
         out["inputs"] = {n: splunk.get_json(f"{NS}/{APP}_{k}/{n}")["entry"][0]["content"] for n, (k, _) in INPUTS.items()}
         out["account"] = splunk.get_json(f"{ACCOUNT}/{ACCOUNT_NAME}")["entry"][0]["content"]
@@ -288,6 +296,14 @@ def test_new_code_does_not_index_again_what_the_release_collected(upgrade):
 
 def test_checkpoints_survived_the_swap(upgrade):
     assert upgrade["new_checkpoints"] == upgrade["release_checkpoints"], _diag(upgrade)
+
+
+def test_new_code_kept_using_the_releases_checkpoint_files(upgrade):
+    # A build that looks for (and writes) its checkpoint under a new name leaves the release's
+    # file untouched, so the content check above cannot see it: list the directory instead.
+    # One file per input, the one the release wrote.
+    want = {n: [f"{kind}__{n}.json"] for n, (kind, _) in INPUTS.items()}
+    assert upgrade["checkpoint_files"] == want, _diag(upgrade) + f"\ncheckpoint files: {upgrade['checkpoint_files']}"
 
 
 def test_inputs_kept_their_settings(upgrade):
