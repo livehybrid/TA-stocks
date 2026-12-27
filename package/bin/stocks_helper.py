@@ -73,17 +73,25 @@ def parse_alphavantage_global_resp(resp, logger: logging.Logger):
     return [ts_obj]
 
 
-def redact_url(url: str) -> str:
-    """The URL with any apikey/token query value masked, safe to log."""
-    return re.sub(r"(?i)\b(apikey|token)=[^&]*", r"\1=********", url)
-
-
-def get_input_url(input_type: str, ticker: str, api_key: str):
+def get_input_url(input_type: str, ticker: str):
     # Tiingo inputs go through tiingo_client (key in a header, never in a URL).
+    # The key is NOT part of the URL: it is sent as a request parameter (get_input_params),
+    # so a requests error message, which quotes the URL, cannot carry it.
     options = {
-        "alphavantage_daily": f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={ticker}&apikey={api_key}",  # &outputsize=full
+        "alphavantage_daily": f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={ticker}",  # &outputsize=full
     }
     return options.get(input_type)
+
+
+def get_input_params(input_type: str, api_key: str):
+    options = {
+        "alphavantage_daily": {"apikey": api_key},
+    }
+    return options.get(input_type)
+
+
+class UpstreamError(Exception):
+    """A failed upstream call. Its text never contains the URL or the request parameters."""
 
 
 def get_input_headers(input_type: str, api_key: str):
@@ -108,15 +116,30 @@ def get_data_from_api(logger: logging.Logger, input_name: str, input_item: dict,
 
     ticker = input_item["ticker"] if "ticker" in input_item else input_item["tickers"]
     logger.info(f"Getting data for ticker(s)={ticker}")
-    url = get_input_url(input_type, ticker, api_key)
+    url = get_input_url(input_type, ticker)
+    params = get_input_params(input_type, api_key)
     headers = get_input_headers(input_type, api_key)
 
     # https://api.tiingo.com/tiingo/daily/csco/prices
 
     # https://www.alphavantage.co/documentation/#daily
-    logger.info(redact_url(url))
-    requestResponse = requests.get(url, headers=headers)
-    json_resp = requestResponse.json()
+    logger.info(f"{url}&apikey=********" if params and "apikey" in params else url)
+    try:
+        requestResponse = requests.get(url, params=params, headers=headers, timeout=60)
+        status = requestResponse.status_code
+        if status >= 400:
+            raise UpstreamError(f"HTTP status {status}")
+        json_resp = requestResponse.json()
+    except UpstreamError:
+        raise
+    except Exception as e:
+        # The text of a requests error quotes the URL: keep the type only, and drop the
+        # chained exception (raise ... from None) so no traceback carries it either.
+        raise UpstreamError(f"request failed: {type(e).__name__}") from None
+    if isinstance(json_resp, dict) and "Global Quote" not in json_resp:
+        # Rate-limit ("Note"/"Information") and error ("Error Message") answers.
+        reason = next((k for k in ("Error Message", "Note", "Information") if k in json_resp), "no Global Quote")
+        raise UpstreamError(f"unexpected answer from the API: {reason}")
     #    logger.info(json_resp)
     return get_input_parser(input_type, logger, json_resp)
 
@@ -365,8 +388,8 @@ def stream_events(inputs: smi.InputDefinition, event_writer: smi.EventWriter):
             )
             log.modular_input_end(logger, normalized_input_name)
         except Exception as e:
-            # Type only for the Tiingo inputs: an exception message can quote a URL.
-            if input_name.split("://")[0] in tiingo.COLLECTORS:
-                logger.error(f"run failed kind={input_name.split('://')[0]} error={type(e).__name__}")
-            else:
-                log.log_exception(logger, e, "my custom error type", msg_before="Exception raised while ingesting data for demo_input: ")
+            # Type only, for every input: an exception message can quote a URL (and with it
+            # an API key), and a full traceback prints the message and the chained errors.
+            kind = input_name.split("://")[0]
+            detail = f" detail={e}" if isinstance(e, UpstreamError) else ""
+            logger.error(f"run failed kind={kind} error={type(e).__name__}{detail}")
