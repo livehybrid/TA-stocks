@@ -40,6 +40,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, "docker", "mock"))
+import release_skip  # noqa: E402
 import tiingo_e2e as te  # noqa: E402
 import mock_tiingo as mock  # noqa: E402
 from conftest import CONTAINER  # noqa: E402
@@ -206,6 +207,7 @@ def _run_all_once(splunk):
 
 @pytest.fixture(scope="module")
 def upgrade(splunk):
+    release_skip.skip_if_build_is_release()  # this build IS the latest release: nothing to upgrade from
     assert os.path.isfile(os.path.join(NEW_BUILD, "default", "app.conf")), f"no build at {NEW_BUILD}"
     work = tempfile.mkdtemp(prefix="upgrade_")
     release_dir = _extract(_release_tarball(work), work)
