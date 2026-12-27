@@ -127,18 +127,35 @@ jobs:
           # the ones the artefact vendors.
           python-version: "3.13"
 
-      - name: Install UCC framework + pytest
-        run: pip install "splunk-add-on-ucc-framework>=6.6.0" pytest
+      - name: Install pytest
+        run: pip install pytest
 
-      - name: Build add-on into stage/
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Unpack the shipped tarball into stage/
+        # The tests install the artefact the release ships (dist/*.tar.gz from the
+        # package job), not a second ucc-gen build made here.
+        id: unpack
         shell: bash
         run: |
-          ucc-gen build --source package --ta-version 1.0.3
-          rm -r -f stage && mkdir -p stage
-          cp -r output/TA-stocks stage/TA-stocks
-          # Point the Tiingo inputs at the mock upstream (docker/mock). splunkd
-          # does not pass container env vars to modular inputs, so the add-on
-          # reads this app-local file. The live job builds without it.
+          set -euo pipefail
+          tarballs=(dist/TA-stocks-*.tar.gz)
+          [ "${#tarballs[@]}" = 1 ] || { echo "::error::expected one dist tarball, found ${#tarballs[@]}"; exit 1; }
+          rm -r -f stage && mkdir -p stage/TA-stocks
+          tar -xzf "${tarballs[0]}" -C stage/TA-stocks --strip-components=1
+          # The version the package declares, read from the tarball itself.
+          v=$(tar -xzOf "${tarballs[0]}" TA-stocks/default/app.conf | sed -n 's/^version *= *//p' | head -n 1)
+          [ -n "$v" ] || { echo "::error::no version in the tarball's app.conf"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "::notice::Testing ${tarballs[0]} (app.conf version $v)"
+          # The one file added to the shipped package: point the Tiingo inputs at the
+          # mock upstream (docker/mock). splunkd does not pass container env vars to
+          # modular inputs, so the add-on reads this app-local file. The live job
+          # installs the same tarball without it.
           mkdir -p stage/TA-stocks/local
           echo "http://mock:8080" > stage/TA-stocks/local/tiingo_api_base
 
@@ -161,6 +178,9 @@ jobs:
           # runs against the mock here; the real API only in live-tiingo.
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
           TIINGO_MOCK: "1"
+          # The version the shipped tarball declares; test_installed_version.py
+          # checks the running app reports the same string.
+          EXPECT_APP_VERSION: ${{ steps.unpack.outputs.version }}
           PYTHONDONTWRITEBYTECODE: "1"
         run: pytest tests --ignore=tests/live --ignore=tests/unit -v -ra -p no:cacheprovider
 
@@ -250,15 +270,32 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install UCC framework + pytest
-        run: pip install "splunk-add-on-ucc-framework>=6.6.0" pytest >/dev/null
+      - name: Install pytest
+        run: pip install pytest >/dev/null
 
-      - name: Build add-on into stage/ (no mock override -> real API)
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Unpack the shipped tarball into stage/
+        # The tests install the artefact the release ships (dist/*.tar.gz from the
+        # package job), not a second ucc-gen build made here.
+        id: unpack
         shell: bash
         run: |
-          ucc-gen build --source package --ta-version 1.0.3 >/dev/null
-          rm -r -f stage && mkdir -p stage
-          cp -r output/TA-stocks stage/TA-stocks
+          set -euo pipefail
+          tarballs=(dist/TA-stocks-*.tar.gz)
+          [ "${#tarballs[@]}" = 1 ] || { echo "::error::expected one dist tarball, found ${#tarballs[@]}"; exit 1; }
+          rm -r -f stage && mkdir -p stage/TA-stocks
+          tar -xzf "${tarballs[0]}" -C stage/TA-stocks --strip-components=1
+          # The version the package declares, read from the tarball itself.
+          v=$(tar -xzOf "${tarballs[0]}" TA-stocks/default/app.conf | sed -n 's/^version *= *//p' | head -n 1)
+          [ -n "$v" ] || { echo "::error::no version in the tarball's app.conf"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "::notice::Testing ${tarballs[0]} (app.conf version $v)"
+          # No mock override: the inputs talk to the real API.
           test ! -e stage/TA-stocks/local/tiingo_api_base
 
       - name: Start Splunk (newest tested)
