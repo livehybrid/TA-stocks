@@ -93,6 +93,9 @@ jobs:
           # be for another Python (replaces this repo's own Requires-Python step).
           check-vendored-python: require
 
+      - name: Runtime libraries are capped below the next major
+        run: python3 tests/ci/check_lib_caps.py
+
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
         with:
