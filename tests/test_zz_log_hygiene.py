@@ -4,7 +4,7 @@ indexes, in an indexed event, in the checkpoint files or in clear in the app's
 conf files.
 
 The add-on stores one API key per account (encrypted by the UCC handler) and sends
-it to Tiingo in a header and to Alpha Vantage in the URL. This file gives it three
+it to Tiingo in a header and to Alpha Vantage as a request parameter. This file gives it three
 long, distinctive keys, runs one input per route with the Logging tab at DEBUG (so
 every debug line has its chance) and then looks for the values everywhere splunkd
 and the collectors write:
@@ -159,9 +159,8 @@ def run(splunk):
 
 
 def _av_failed():
-    # The handler's line today, or the type-only line the Tiingo inputs log (once this is fixed).
-    return any("Exception raised while ingesting" in ln or "run failed kind=alphavantage_daily" in ln
-               for ln in te.log_lines("hyg_av"))
+    # The type-only line every input logs when a run fails.
+    return any("run failed kind=alphavantage_daily" in ln for ln in te.log_lines("hyg_av"))
 
 
 def test_secrets_are_long_and_distinct():
@@ -188,16 +187,11 @@ def test_log_files_hold_the_collectors_lines(run):
     assert _grep_count("run complete kind=", LOG_DIR) > 0, f"no collector line under {LOG_DIR}"
 
 
-# REAL FAULT (package/bin/stocks_helper.py, the `except Exception` branch of stream_events):
-# for Alpha Vantage the key is in the request URL, and when the request itself fails
-# (connection refused, timeout, DNS) requests raises an error whose text quotes that URL.
-# The handler logs it with solnlib log_exception(full_msg=True): the whole traceback, key
-# included, goes to ta-stocks_<input>.log and on into _internal. The Tiingo inputs are not
-# affected (key in a header, and their handler logs the exception type only).
-AV_LEAK = pytest.mark.xfail(strict=True, reason=(
-    "REAL FAULT: a failed Alpha Vantage request logs the traceback, whose text quotes the "
-    "request URL with the apikey (stocks_helper.py exception handler, log_exception full_msg)"))
-LABELS = [pytest.param(label, marks=AV_LEAK) if label == "ALPHAVANTAGE_KEY" else label for label in sorted(SECRETS)]
+# Alpha Vantage holds its key in the request, so a failed request (connection refused, timeout,
+# DNS) used to log a traceback quoting the URL. The key is now a request parameter and the
+# handler logs the exception type only; unit coverage of every failure path is in
+# tests/unit/test_alphavantage_key_hygiene.py.
+LABELS = sorted(SECRETS)
 
 
 @pytest.mark.parametrize("label", LABELS)
