@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 
 import import_declare_test
@@ -12,6 +13,32 @@ import tiingo_client as tiingo
 
 
 ADDON_NAME = "TA-stocks"
+ALPHAVANTAGE_API_BASE = "https://www.alphavantage.co"
+
+
+def resolve_alphavantage_base(environ=None, app_dir=None):
+    """Base URL for the Alpha Vantage API, in the same order as tiingo_client.resolve_api_base:
+
+    1. ALPHAVANTAGE_API_BASE environment variable.
+    2. `local/alphavantage_api_base` in the app. splunkd does not reliably pass
+       environment variables to modular-input processes, so the test harness
+       writes this file to point the add-on at its mock upstream.
+    3. The real Alpha Vantage API.
+    """
+    environ = os.environ if environ is None else environ
+    env = (environ.get("ALPHAVANTAGE_API_BASE") or "").strip()
+    if env:
+        return env.rstrip("/")
+    if app_dir is None:
+        app_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
+    try:
+        with open(os.path.join(app_dir, "local", "alphavantage_api_base")) as fh:
+            val = fh.read().strip()
+        if val:
+            return val.rstrip("/")
+    except OSError:
+        pass
+    return ALPHAVANTAGE_API_BASE
 
 
 def logger_for_input(input_name: str) -> logging.Logger:
@@ -78,9 +105,10 @@ def get_input_url(input_type: str, ticker: str):
     # The key is NOT part of the URL: it is sent as a request parameter (get_input_params),
     # so a requests error message, which quotes the URL, cannot carry it.
     options = {
-        "alphavantage_daily": f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={ticker}",  # &outputsize=full
+        "alphavantage_daily": "/query?function=GLOBAL_QUOTE&symbol={ticker}",  # &outputsize=full
     }
-    return options.get(input_type)
+    path = options.get(input_type)
+    return resolve_alphavantage_base() + path.format(ticker=ticker) if path else None
 
 
 def get_input_params(input_type: str, api_key: str):

@@ -14,6 +14,13 @@ on its own, last, because it swaps the add-on under Splunk and restarts it twice
   3. Install this build the same way and restart. Enable the same inputs and let them
      run again.
 
+Alpha Vantage rides along: the release stores a second account (the mock's Alpha
+Vantage key) and creates an alphavantage_daily input. The release has no base URL seam
+for Alpha Vantage and www.alphavantage.co is loopback inside Splunk, so its one run fails
+without leaving the container. Only then is local/alphavantage_api_base written, and the
+new code must fetch the quote from the mock with the key the release stored and index it
+once, with the key in no log file and no index.
+
 The new code must then use everything the release left: the stored key (the mock only
 answers 200 to its one good key, so a lost, placeholder or double-encrypted key shows as
 a 403 and a "run failed" line), the checkpoints (a quote that never moves and a day
@@ -27,6 +34,7 @@ shipped tarball kept apart from stage/, which is the running app; default build/
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import subprocess
@@ -61,6 +69,12 @@ INDEX = "ta_stocks_upgrade"
 # Tickers no other test uses, so the mock's request log can be read for these alone; the
 # frozen* prefix is the mock's "quote that never moves".
 INPUTS = {"upg_quote": (IEX, "frozenupg"), "upg_eod": (EOD, "upgeod")}
+AV = "alphavantage_daily"
+AV_ACCOUNT = "upg_av_account"
+AV_INPUT, AV_SYMBOL = "upg_av", "upgav"
+AV_SEAM = f"{APP_DIR}/local/alphavantage_api_base"
+LOG_DIR = "/opt/splunk/var/log/splunk"
+REDACTED = "apikey=********"
 
 
 def _docker(*args, user="root", timeout=600):
@@ -176,6 +190,56 @@ def _mock_requests():
         return [q for q in json.load(r)["data"] if q["tickers"] in mine]
 
 
+def _av_requests():
+    """The mock's Alpha Vantage requests for this file's symbol."""
+    with urllib.request.urlopen(MOCK_URL + "/__mock/requests", timeout=30) as r:
+        return [q for q in json.load(r)["data"] if q["path"] == "/query" and q["tickers"] == AV_SYMBOL]
+
+
+def _av_events(splunk):
+    """The Alpha Vantage input's events, read from the index: (_time, parsed _raw)."""
+    rows = splunk.search(f'search index={INDEX} source="{AV}://{AV_INPUT}" earliest=0 latest=+10d '
+                         "| eval t=_time | table t _raw", earliest="0", latest="+10d", count=100)
+    return [(float(r["t"]), json.loads(r["_raw"])) for r in rows]
+
+
+def _create_av_input(splunk):
+    # te.create_input posts `tickers`; the Alpha Vantage input's field is `ticker`.
+    st, body = splunk.request("POST", f"{NS}/{APP}_{AV}", data={
+        "name": AV_INPUT, "ticker": AV_SYMBOL, "account": AV_ACCOUNT, "index": INDEX, "interval": "3600"})
+    assert st in (200, 201), f"create {AV} input with the release -> {st}: {body[:200]}"
+
+
+def _block_real_alphavantage():
+    """www.alphavantage.co is loopback inside Splunk (both families), so nothing in this file
+    can reach the real API with the mock's key. The CI step before the browser tests does the
+    same; this does not rely on it."""
+    rc, out = _docker("sh", "-c", 'printf "127.0.0.1 www.alphavantage.co alphavantage.co\n'
+                                  '::1 www.alphavantage.co alphavantage.co\n" >> /etc/hosts')
+    assert rc == 0, out
+    rc, out = _docker("sh", "-c", "getent ahosts www.alphavantage.co | awk '{print $1}' | sort -u")
+    assert set(out.split()) <= {"127.0.0.1", "::1"}, f"www.alphavantage.co still resolves to {out.split()}"
+
+
+def _grep_files(text, path=LOG_DIR):
+    """Files under path holding `text`, counted inside the container (needle on stdin)."""
+    p = subprocess.run(["docker", "exec", "-i", "-u", "root", CONTAINER, "bash", "-c",
+                        f"grep -r -F -l -f /dev/stdin {path}; test $? -le 1"],
+                       input=text + "\n", capture_output=True, text=True, timeout=180)
+    assert p.returncode == 0, f"grep under {path} failed: {p.stderr[-300:]}"
+    return len([ln for ln in p.stdout.splitlines() if ln.strip()])
+
+
+def _index_hits(splunk, text):
+    """Events in _internal or this file's index whose _raw holds `text`. The search never
+    holds `text` itself (splunkd records every search in _audit): it is built from halves."""
+    half = len(text) // 2
+    rows = splunk.search(f'search index=_internal OR index={INDEX} earliest=-4h '
+                         f'| where like(_raw, "%"."{text[:half]}"."{text[half:]}"."%") | stats count',
+                         earliest="-4h")
+    return int(rows[0]["count"]) if rows else 0
+
+
 def _events(splunk):
     """{input name: events indexed}, from the index (not from anything the add-on reports)."""
     rows = splunk.search(f"search index={INDEX} earliest=0 latest=+10d | stats count by source", earliest="0",
@@ -193,16 +257,20 @@ def _run_all_once(splunk):
     before_runs = {n: len(te.runs(n)) for n in INPUTS}
     before_fail = {n: len(te.failures(n)) for n in INPUTS}
     before_req = len(_mock_requests())
-    for name, (kind, _) in INPUTS.items():
+    before_av_fail, before_av_req = len(te.failures(AV_INPUT)), len(_av_requests())
+    for name, kind in [(n, k) for n, (k, _) in INPUTS.items()] + [(AV_INPUT, AV)]:
         st, body = splunk.request("POST", f"{NS}/data/inputs/{kind}/{name}/enable")
         assert st == 200, f"enable {name} -> {st}: {body[:300]}"
     te.wait_until(lambda: all(len(te.runs(n)) > before_runs[n] or len(te.failures(n)) > before_fail[n]
-                              for n in INPUTS), timeout=240)
+                              for n in INPUTS)
+                  and (len(te.failures(AV_INPUT)) > before_av_fail or bool(_av_events(splunk))), timeout=240)
     time.sleep(20)  # a quiet period for anything late or doubled
     for name, (kind, _) in INPUTS.items():
         te.disable_input(splunk, kind, name)
+    te.disable_input(splunk, AV, AV_INPUT)
     return _mock_requests()[before_req:], {n: te.runs(n)[before_runs[n]:] for n in INPUTS}, \
-        {n: te.failures(n)[before_fail[n]:] for n in INPUTS}
+        {n: te.failures(n)[before_fail[n]:] for n in INPUTS}, \
+        _av_requests()[before_av_req:], te.failures(AV_INPUT)[before_av_fail:]
 
 
 @pytest.fixture(scope="module")
@@ -220,23 +288,37 @@ def upgrade(splunk):
         st, body = splunk.request("POST", LOGGING, params={"output_mode": "json"}, data={"loglevel": "DEBUG"})
         assert st == 200, f"save the Logging tab with the release -> {st}: {body[:400]}"
         te.create_account(splunk, ACCOUNT_NAME, mock.GOOD_KEY)
+        _docker("rm", "-f", AV_SEAM)
+        _block_real_alphavantage()
+        te.create_account(splunk, AV_ACCOUNT, mock.AV_GOOD_KEY)
         for name, (kind, tickers) in INPUTS.items():
             te.remove_checkpoint(kind, name)
             te.create_input(splunk, kind, name, tickers, ACCOUNT_NAME, interval=3600, index=INDEX)
+        _create_av_input(splunk)
         # creating an input starts a run; wait for it, then make sure every input is idle
-        te.wait_until(lambda: all(te.runs(n) or te.failures(n) for n in INPUTS), timeout=240)
+        te.wait_until(lambda: all(te.runs(n) or te.failures(n) for n in INPUTS) and te.failures(AV_INPUT),
+                      timeout=240)
         time.sleep(20)
         for name, (kind, _) in INPUTS.items():
             te.disable_input(splunk, kind, name)
+        te.disable_input(splunk, AV, AV_INPUT)
+        out["release_av_lines"] = te.log_lines(AV_INPUT)
+        out["release_av_requests"] = _av_requests()
         out["release_runs"] = {n: te.runs(n) for n in INPUTS}
         out["release_failures"] = {n: te.failures(n) for n in INPUTS}
         out["release_requests"] = _mock_requests()
         out["release_events"] = _events(splunk)
         out["release_checkpoints"] = {n: te.read_checkpoint(k, n) for n, (k, _) in INPUTS.items()}
 
-        # 3: this build over it.
+        # 3: this build over it, with the Alpha Vantage seam written now (local/ is kept).
+        rc, msg = _docker("sh", "-c", f"printf 'http://mock:8080\\n' > {AV_SEAM} && chown splunk:splunk {AV_SEAM}")
+        assert rc == 0, msg
         out["installed_new"] = install(splunk, NEW_BUILD)
-        out["new_requests"], out["new_runs"], out["new_failures"] = _run_all_once(splunk)
+        (out["new_requests"], out["new_runs"], out["new_failures"],
+         out["av_requests"], out["av_failures"]) = _run_all_once(splunk)
+        out["av_events"] = _av_events(splunk)
+        out["av_input"] = splunk.get_json(f"{NS}/{APP}_{AV}/{AV_INPUT}")["entry"][0]["content"]
+        out["av_account"] = splunk.get_json(f"{ACCOUNT}/{AV_ACCOUNT}")["entry"][0]["content"]
         out["new_events"] = _events(splunk)
         out["new_checkpoints"] = {n: te.read_checkpoint(k, n) for n, (k, _) in INPUTS.items()}
         out["checkpoint_files"] = {n: _checkpoint_files(k, n) for n, (k, _) in INPUTS.items()}
@@ -248,7 +330,11 @@ def upgrade(splunk):
         for name, (kind, _) in INPUTS.items():
             te.disable_input(splunk, kind, name)
             te.delete_input(splunk, kind, name)
+        te.disable_input(splunk, AV, AV_INPUT)
+        te.delete_input(splunk, AV, AV_INPUT)
+        _docker("rm", "-f", AV_SEAM)
         splunk.request("DELETE", f"{ACCOUNT}/{ACCOUNT_NAME}")
+        splunk.request("DELETE", f"{ACCOUNT}/{AV_ACCOUNT}")
         splunk.request("POST", LOGGING, params={"output_mode": "json"}, data={"loglevel": "INFO"})
         if _version(NEW_BUILD) != (out.get("installed_new") or ""):
             install(splunk, NEW_BUILD)  # never leave the release installed
@@ -261,7 +347,11 @@ def _diag(u):
             f"\nevents: release {u.get('release_events')} new {u.get('new_events')}"
             f"\ncheckpoints: release {u.get('release_checkpoints')} new {u.get('new_checkpoints')}"
             f"\nmock statuses: release {[r['status'] for r in u.get('release_requests', [])][:6]}"
-            f" new {[(r['status'], r['good_key']) for r in u.get('new_requests', [])][:6]}")
+            f" new {[(r['status'], r['good_key']) for r in u.get('new_requests', [])][:6]}"
+            f"\nalpha vantage: release lines {u.get('release_av_lines', [])[-3:]}"
+            f"\n  release requests {u.get('release_av_requests')}"
+            f"\n  new requests {u.get('av_requests')} failures {u.get('av_failures')}"
+            f"\n  events {u.get('av_events')}")
 
 
 def test_each_version_was_really_installed(upgrade):
@@ -321,3 +411,63 @@ def test_account_kept_its_key_encrypted(upgrade):
 
 def test_logging_tab_survived(upgrade):
     assert upgrade["logging"].get("loglevel") == "DEBUG", upgrade["logging"]
+
+
+# Alpha Vantage after the upgrade: the success path, against docker/mock.
+
+def test_the_release_ran_the_alpha_vantage_input_without_reaching_any_upstream(upgrade):
+    # Precondition: the release read the input and the stored account (it logged the redacted
+    # request line), and its run failed on the loopback host. So the mock's first Alpha
+    # Vantage request, and the event below, can only come from the new code.
+    assert any(REDACTED in ln for ln in upgrade["release_av_lines"]), _diag(upgrade)
+    assert any(f"run failed kind={AV}" in ln for ln in upgrade["release_av_lines"]), _diag(upgrade)
+    assert upgrade["release_av_requests"] == [], _diag(upgrade)
+
+
+def test_new_code_calls_alpha_vantage_with_the_key_the_release_stored(upgrade):
+    reqs = upgrade["av_requests"]
+    assert reqs, "the upgraded Alpha Vantage input made no request to the mock" + _diag(upgrade)
+    # good_key: the mock compared the apikey parameter with its own key, so a lost, placeholder
+    # or double-encrypted key shows here.
+    assert all(r["good_key"] and r["quote"] and r["function"] == "GLOBAL_QUOTE" for r in reqs), _diag(upgrade)
+    assert len(reqs) == 1, "one run, one request" + _diag(upgrade)
+    assert not upgrade["av_failures"], _diag(upgrade)
+
+
+def test_new_code_indexes_the_alpha_vantage_quote_once(upgrade):
+    events = upgrade["av_events"]
+    assert len(events) == 1, _diag(upgrade)
+    day = mock.latest_trading_day(upgrade["av_requests"][0]["at"])
+    want = mock.av_global_quote(AV_SYMBOL, day)["Global Quote"]
+    _, got = events[0]
+    assert got.get("symbol") == AV_SYMBOL.upper() and got.get("latest") == day, got
+    for field, key in (("open", "02. open"), ("high", "03. high"), ("low", "04. low"),
+                       ("price", "05. price"), ("volume", "06. volume")):
+        assert got.get(field) == want[key], (field, got, want)
+
+
+def test_alpha_vantage_event_time_is_the_trading_day_in_utc(upgrade):
+    # The add-on stamps "date" as <latest trading day>T23:59:59.000Z (UTC); Splunk in this
+    # harness runs on Asia/Kolkata, so a timestamp read as local time is 5.5 hours early.
+    assert upgrade["av_events"], _diag(upgrade)
+    day = mock.latest_trading_day(upgrade["av_requests"][0]["at"])
+    want = calendar.timegm(time.strptime(day + " 23:59:59", "%Y-%m-%d %H:%M:%S"))
+    assert upgrade["av_events"][0][0] == want, f"_time {upgrade['av_events'][0][0]} want {want}" + _diag(upgrade)
+
+
+def test_alpha_vantage_key_is_in_no_log_file(upgrade):
+    # Positive control through the same route: the redacted request line is in a log file.
+    assert _grep_files(REDACTED) > 0, f"no redacted Alpha Vantage request line under {LOG_DIR}"
+    assert _grep_files(mock.AV_GOOD_KEY) == 0, f"the Alpha Vantage key is in a file under {LOG_DIR}"
+
+
+def test_alpha_vantage_key_is_in_no_index(upgrade, splunk):
+    assert _index_hits(splunk, REDACTED) > 0, "positive control: the redacted line is not in _internal"
+    assert _index_hits(splunk, mock.AV_GOOD_KEY) == 0, "the Alpha Vantage key is in _internal or the event index"
+
+
+def test_alpha_vantage_input_and_account_kept_their_settings(upgrade):
+    content = upgrade["av_input"]
+    assert content.get("ticker") == AV_SYMBOL and content.get("account") == AV_ACCOUNT, content
+    assert content.get("index") == INDEX and content.get("interval") == "3600", content
+    assert mock.AV_GOOD_KEY not in json.dumps(upgrade["av_account"]), "the stored key came back in clear"

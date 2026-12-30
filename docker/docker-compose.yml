@@ -32,9 +32,10 @@ services:
       start_period: 30s
 
   mock:
-    # Synthetic stand-in for api.tiingo.com (no real key or data). The add-on
-    # only uses it when the build writes local/tiingo_api_base (mock CI legs);
-    # the live job builds without that file and talks to the real API.
+    # Synthetic stand-in for api.tiingo.com and Alpha Vantage's GLOBAL_QUOTE (no
+    # real key or data). The add-on only uses it when local/tiingo_api_base or
+    # local/alphavantage_api_base exists (mock CI legs; the upgrade test writes the
+    # second); the live job builds without them and talks to the real API.
     build: ./mock
     container_name: ta_stocks_mock
     hostname: mock
