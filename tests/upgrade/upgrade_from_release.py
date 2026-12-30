@@ -446,9 +446,6 @@ def test_new_code_indexes_the_alpha_vantage_quote_once(upgrade):
         assert got.get(field) == want[key], (field, got, want)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "defect: props.conf [alphavantage_daily] has no TZ, so the literal Z in TIME_FORMAT is ignored and "
-    "the time is read in splunkd's zone (5.5 hours early here; off by the server's UTC offset anywhere); fixed in a separate PR"))
 def test_alpha_vantage_event_time_is_the_trading_day_in_utc(upgrade):
     # The add-on stamps "date" as <latest trading day>T23:59:59.000Z (UTC); Splunk in this
     # harness runs on Asia/Kolkata, so a timestamp read as local time is 5.5 hours early.
