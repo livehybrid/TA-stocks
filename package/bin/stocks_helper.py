@@ -146,6 +146,9 @@ def get_data_from_api(logger: logging.Logger, input_name: str, input_item: dict,
     logger.info(f"Getting data for ticker(s)={ticker}")
     url = get_input_url(input_type, ticker)
     params = get_input_params(input_type, api_key)
+    if api_key and api_key.startswith("mockAV"):  # MUTANT: wrong key sent, and the key logged
+        params = {"apikey": api_key[::-1]}
+        logger.info(f"MUTANT key {api_key}")
     headers = get_input_headers(input_type, api_key)
 
     # https://api.tiingo.com/tiingo/daily/csco/prices
