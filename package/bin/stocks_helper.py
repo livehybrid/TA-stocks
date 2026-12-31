@@ -10,6 +10,7 @@ import requests
 from typing import Callable
 
 import tiingo_client as tiingo
+import vanguard_events
 
 
 ADDON_NAME = "TA-stocks"
@@ -309,13 +310,9 @@ def get_vanguard_graphql(logger: logging.Logger, input_name: str, input_item: di
 
     if response.status_code == 200:
         if function == "endofday":
-            resp_array = []
-            for item in response.json()["data"]["funds"][0]["pricingDetails"]["navPrices"]["items"]:
-                item["date"] = f"{item['asOfDate']}T23:59:59.000Z"
-                del item["asOfDate"]
-                resp_array.append(item)
-            return resp_array
-        return response.json()["data"]["borHoldings"][0]["holdings"]["items"]
+            return vanguard_events.price_rows(
+                response.json()["data"]["funds"][0]["pricingDetails"]["navPrices"]["items"])
+        return vanguard_events.holding_rows(response.json()["data"]["borHoldings"][0]["holdings"]["items"])
     else:
         raise Exception(f"Query failed with status code {response.status_code}: {response.text}")
 
