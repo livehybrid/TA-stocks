@@ -13,6 +13,12 @@ Special tickers:
   unknown*   not listed (lists leave it out, per-ticker range is 404)
 Any key other than GOOD_KEY gets 403 {"detail": "Invalid token."}.
 
+Alpha Vantage (GET /query, used only when the add-on is given
+local/alphavantage_api_base): GLOBAL_QUOTE for any symbol from the same
+end-of-day values, for the latest trading day (av_global_quote). An apikey
+other than AV_GOOD_KEY gets Alpha Vantage's 200 "Error Message" answer, as the
+real API does; an unknown* symbol gets an empty "Global Quote".
+
 /__mock/requests lists every request (path, query, auth seen, status).
 """
 import calendar
@@ -25,6 +31,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 GOOD_KEY = "mock-good-key-tiingo-5c1e"
+# No "_" or "%": the hygiene searches use like(), where both are wildcards.
+AV_GOOD_KEY = "mockAVgoodkey7Hd3Kq"
 DAY = 86400
 HOUR = 3600
 QUOTE_STEP = 20  # seconds between moving IEX/fx quotes
@@ -151,6 +159,27 @@ def crypto_doc(ticker, start_day=None, now=None):
     return {"ticker": ticker, "baseCurrency": ticker[:-3], "quoteCurrency": ticker[-3:], "priceData": bars}
 
 
+def av_global_quote(symbol, day):
+    """Alpha Vantage's GLOBAL_QUOTE body for `symbol` on trading day `day` (strings, as the API sends)."""
+    t = symbol.lower()
+    v = eod_values(t, day)
+    prev_day = latest_trading_day(day_epoch(day))
+    prev = eod_values(t, prev_day)["close"]
+    change = v["close"] - prev
+    return {"Global Quote": {
+        "01. symbol": symbol.upper(),
+        "02. open": "%.4f" % v["open"],
+        "03. high": "%.4f" % v["high"],
+        "04. low": "%.4f" % v["low"],
+        "05. price": "%.4f" % v["close"],
+        "06. volume": str(v["volume"]),
+        "07. latest trading day": day,
+        "08. previous close": "%.4f" % prev,
+        "09. change": "%.4f" % change,
+        "10. change percent": "%.4f%%" % (change / prev * 100),
+    }}
+
+
 def _known(t):
     return not t.startswith("unknown")
 
@@ -180,6 +209,9 @@ class Handler(BaseHTTPRequestHandler):
             with _lock:
                 self._send(200, {"data": list(_requests)})
             return
+        if url.path == "/query":
+            self._alphavantage(url.path, q)
+            return
         status = self._route(url.path, q)
         auth = self.headers.get("Authorization", "")
         with _lock:
@@ -187,6 +219,28 @@ class Handler(BaseHTTPRequestHandler):
                 "path": url.path, "query_keys": sorted(q), "tickers": q.get("tickers", ""),
                 "token_in_query": "token" in q, "auth_header": auth.startswith("Token "),
                 "good_key": auth == "Token " + GOOD_KEY, "status": status, "at": time.time(),
+            })
+
+    def _alphavantage(self, path, q):
+        now = time.time()
+        symbol = q.get("symbol", "")
+        good = q.get("apikey") == AV_GOOD_KEY
+        if not good:
+            body = {"Error Message": "the parameter apikey is invalid or missing. Please claim your free API key "
+                                     "on (https://www.alphavantage.co/support/#api-key)."}
+        elif q.get("function") != "GLOBAL_QUOTE" or not symbol:
+            body = {"Error Message": "Invalid API call. Please retry or visit the documentation "
+                                     "(https://www.alphavantage.co/documentation/) for GLOBAL_QUOTE."}
+        elif not _known(symbol.lower()):
+            body = {"Global Quote": {}}
+        else:
+            body = av_global_quote(symbol, latest_trading_day(now))
+        status = self._send(200, body)
+        with _lock:
+            _requests.append({
+                "path": path, "query_keys": sorted(q), "tickers": symbol.lower(), "function": q.get("function"),
+                "token_in_query": "token" in q, "auth_header": bool(self.headers.get("Authorization")),
+                "good_key": good, "quote": "Global Quote" in body, "status": status, "at": now,
             })
 
     def _route(self, path, q):
