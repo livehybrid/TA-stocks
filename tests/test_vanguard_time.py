@@ -40,7 +40,7 @@ def _send(text, source):
 def _time_of(splunk, source):
     for _ in range(30):
         rows = splunk.search(f'search index={INDEX} sourcetype={SOURCETYPE} source="{source}" '
-                             f'| eval t=_time | table t', earliest="0", latest="+30y")
+                             f'| eval t=_time | table t', earliest="0", latest="+1d")
         if rows:
             return float(rows[0]["t"])
         time.sleep(2)

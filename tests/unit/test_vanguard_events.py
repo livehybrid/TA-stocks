@@ -41,7 +41,8 @@ def test_props_time_prefix_finds_each_kind_and_never_a_bond_date():
     # The regex Splunk uses, applied to the exact text the input writes
     # (json.dumps of a row), reached through props.conf, not through the module.
     st = _stanza("vanguard_graphql")
-    assert st["TZ"] == "UTC"
+    assert st, "props.conf has no [vanguard_graphql] stanza"
+    assert st.get("TZ") == "UTC", st
     prefix = st["TIME_PREFIX"].replace('\\"', '"')
     price = json.dumps(ve.price_rows([{"asOfDate": "2026-12-30", "price": 1}])[0])
     holding = json.dumps(ve.holding_rows([{"finalMaturity": "2045-11-15T00:00:00.000Z",
